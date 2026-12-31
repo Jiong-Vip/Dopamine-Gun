@@ -1,0 +1,6 @@
+#!/bin/sh
+mkdir -p /var/mobile/Library/Gun
+echo "installed $(date)" >> /var/mobile/Library/Gun/install.marker
+chown -R mobile:mobile /var/mobile/Library/Gun 2>/dev/null || true
+chmod 700 /var/mobile/Library/Gun
+exit 0
