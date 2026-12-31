@@ -122,34 +122,76 @@ static NSDictionary<NSNumber *, NSString *> *GunTargetProcesses(
     return result;
 }
 
-// Remove app-switcher cards for cleaned bundle IDs. Guarded private API:
-// SBMainSwitcherViewController recentAppLayouts / _deleteAppLayout:forReason:
-static NSUInteger GunRemoveSwitcherCards(NSSet<NSString *> *bundleIDs) {
-    Class cls = NSClassFromString(@"SBMainSwitcherViewController");
-    if (!cls || ![cls respondsToSelector:@selector(sharedInstance)]) return 0;
-    id switcher = [cls performSelector:@selector(sharedInstance)];
-    if (!switcher ||
-        ![switcher respondsToSelector:@selector(recentAppLayouts)] ||
-        ![switcher respondsToSelector:@selector(_deleteAppLayout:forReason:)]) {
-        GunLog(@"switcher api unavailable");
-        return 0;
+// Extract bundle ID from an SBAppLayout, trying several private shapes.
+static NSString *GunLayoutBundleID(id layout) {
+    // rolesToLayoutItemsMap: NSDictionary role -> SBDisplayItem
+    id map = nil;
+    if ([layout respondsToSelector:@selector(rolesToLayoutItemsMap)]) {
+        map = [layout performSelector:@selector(rolesToLayoutItemsMap)];
     }
-    NSArray *layouts = [switcher performSelector:@selector(recentAppLayouts)];
-    NSUInteger removed = 0;
-    for (id layout in [layouts copy]) {
-        NSString *bundleID = nil;
-        if ([layout respondsToSelector:@selector(rolesToLayoutItemsMap)]) {
-            NSDictionary *map = [layout performSelector:@selector(rolesToLayoutItemsMap)];
-            for (id item in map.allValues) {
-                if ([item respondsToSelector:@selector(bundleIdentifier)]) {
-                    bundleID = [item performSelector:@selector(bundleIdentifier)];
-                    if (bundleID) break;
-                }
+    if (!map) {
+        @try { map = [layout valueForKey:@"rolesToLayoutItemsMap"]; } @catch (__unused NSException *e) {}
+    }
+    if ([map isKindOfClass:[NSDictionary class]]) {
+        for (id item in [(NSDictionary *)map allValues]) {
+            if ([item respondsToSelector:@selector(bundleIdentifier)]) {
+                NSString *bid = [item performSelector:@selector(bundleIdentifier)];
+                if (bid.length) return bid;
             }
         }
-        if (!bundleID || GunIsProtected(bundleID)) continue;
-        if (![bundleIDs containsObject:bundleID]) continue;
-        // reason 1 = user-initiated delete (same value other tweaks use)
+    }
+    // allItems / displayItems: NSArray of SBDisplayItem
+    for (NSString *selName in @[@"allItems", @"displayItems", @"items"]) {
+        SEL sel = NSSelectorFromString(selName);
+        if (![layout respondsToSelector:sel]) continue;
+        id items = [layout performSelector:sel];
+        if (![items isKindOfClass:[NSArray class]]) continue;
+        for (id item in (NSArray *)items) {
+            if ([item respondsToSelector:@selector(bundleIdentifier)]) {
+                NSString *bid = [item performSelector:@selector(bundleIdentifier)];
+                if (bid.length) return bid;
+            }
+        }
+    }
+    if ([layout respondsToSelector:@selector(bundleIdentifier)]) {
+        return [layout performSelector:@selector(bundleIdentifier)];
+    }
+    return nil;
+}
+
+// Remove app-switcher cards for every non-protected app layout.
+// Cards outlive processes, so this is not limited to just-killed apps.
+static NSUInteger GunRemoveSwitcherCards(void) {
+    Class cls = NSClassFromString(@"SBMainSwitcherViewController");
+    if (!cls || ![cls respondsToSelector:@selector(sharedInstance)]) {
+        GunLog(@"switcher class unavailable");
+        return 0;
+    }
+    id switcher = [cls performSelector:@selector(sharedInstance)];
+    if (!switcher) { GunLog(@"switcher instance nil"); return 0; }
+    NSArray *layouts = nil;
+    for (NSString *selName in @[@"recentAppLayouts", @"appLayouts", @"_recentAppLayouts"]) {
+        SEL sel = NSSelectorFromString(selName);
+        if ([switcher respondsToSelector:sel]) {
+            layouts = [switcher performSelector:sel];
+            if (layouts.count) break;
+        }
+    }
+    if (!layouts.count) {
+        @try { layouts = [switcher valueForKey:@"recentAppLayouts"]; } @catch (__unused NSException *e) {}
+    }
+    GunLog([NSString stringWithFormat:@"switcher layouts=%lu deleteApi=%d",
+        (unsigned long)layouts.count,
+        [switcher respondsToSelector:@selector(_deleteAppLayout:forReason:)]]);
+    if (!layouts.count ||
+        ![switcher respondsToSelector:@selector(_deleteAppLayout:forReason:)]) {
+        return 0;
+    }
+    NSUInteger removed = 0;
+    for (id layout in [layouts copy]) {
+        NSString *bundleID = GunLayoutBundleID(layout);
+        if (!bundleID) { GunLog(@"layout bundleID unknown"); continue; }
+        if (GunIsProtected(bundleID)) continue;
         NSMethodSignature *sig = [switcher methodSignatureForSelector:
             @selector(_deleteAppLayout:forReason:)];
         NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
@@ -214,7 +256,7 @@ static void GunClean(void) {
         }
         __block NSUInteger cards = 0;
         dispatch_sync(dispatch_get_main_queue(), ^{
-            cards = GunRemoveSwitcherCards(hitApps);
+            cards = GunRemoveSwitcherCards();
         });
         double mb = resident / 1048576.0;
         GunLog([NSString stringWithFormat:
