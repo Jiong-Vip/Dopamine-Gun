@@ -16,6 +16,12 @@
 @implementation GunCCModule
 
 - (UIImage *)iconGlyph {
+    NSBundle *bundle = [NSBundle bundleForClass:[self class]];
+    UIImage *image = [UIImage imageNamed:@"glyph" inBundle:bundle
+               compatibleWithTraitCollection:nil];
+    if (image) {
+        return [image imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+    }
     return [UIImage systemImageNamed:@"wind"];
 }
 
