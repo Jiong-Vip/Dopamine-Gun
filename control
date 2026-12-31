@@ -1,0 +1,10 @@
+Package: com.jiong.gun.tweak
+Name: 滚
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Section: Tweaks
+Priority: optional
+Maintainer: Jiong
+Author: Jiong
+Description: 一键清理后台应用并移除任务窗口卡片
+Depends: firmware (>= 16.0), ellekit, com.opa334.ccsupport
