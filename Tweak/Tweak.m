@@ -160,47 +160,39 @@ static NSString *GunLayoutBundleID(id layout) {
 }
 
 // Remove app-switcher cards for every non-protected app layout.
+// iOS 16: SBMainSwitcherControllerCoordinator; older: ViewController.
 // Cards outlive processes, so this is not limited to just-killed apps.
 static NSUInteger GunRemoveSwitcherCards(void) {
-    Class cls = NSClassFromString(@"SBMainSwitcherViewController");
-    if (!cls || ![cls respondsToSelector:@selector(sharedInstance)]) {
-        GunLog(@"switcher class unavailable");
-        return 0;
-    }
-    id switcher = [cls performSelector:@selector(sharedInstance)];
-    if (!switcher) { GunLog(@"switcher instance nil"); return 0; }
-    NSArray *layouts = nil;
-    for (NSString *selName in @[@"recentAppLayouts", @"appLayouts", @"_recentAppLayouts"]) {
-        SEL sel = NSSelectorFromString(selName);
-        if ([switcher respondsToSelector:sel]) {
-            layouts = [switcher performSelector:sel];
-            if (layouts.count) break;
+    id switcher = nil;
+    for (NSString *clsName in @[@"SBMainSwitcherControllerCoordinator",
+                                @"SBMainSwitcherViewController"]) {
+        Class cls = NSClassFromString(clsName);
+        if (cls && [cls respondsToSelector:@selector(sharedInstance)]) {
+            switcher = [cls performSelector:@selector(sharedInstance)];
+            if (switcher) break;
         }
     }
-    if (!layouts.count) {
-        @try { layouts = [switcher valueForKey:@"recentAppLayouts"]; } @catch (__unused NSException *e) {}
-    }
-    GunLog([NSString stringWithFormat:@"switcher layouts=%lu deleteApi=%d",
-        (unsigned long)layouts.count,
-        [switcher respondsToSelector:@selector(_deleteAppLayout:forReason:)]]);
-    if (!layouts.count ||
-        ![switcher respondsToSelector:@selector(_deleteAppLayout:forReason:)]) {
+    if (!switcher) { GunLog(@"switcher instance nil"); return 0; }
+    if (![switcher respondsToSelector:@selector(recentAppLayouts)]) {
+        GunLog(@"switcher recentAppLayouts unavailable");
         return 0;
     }
+    NSArray *layouts = [switcher performSelector:@selector(recentAppLayouts)];
+    BOOL canDeleteByID = [switcher respondsToSelector:
+        @selector(_deleteAppLayoutsMatchingBundleIdentifier:)];
+    GunLog([NSString stringWithFormat:@"switcher class=%@ layouts=%lu deleteByID=%d",
+        NSStringFromClass([switcher class]),
+        (unsigned long)layouts.count, canDeleteByID]);
+    if (!layouts.count || !canDeleteByID) return 0;
+    NSMutableSet<NSString *> *done = [NSMutableSet set];
     NSUInteger removed = 0;
     for (id layout in [layouts copy]) {
         NSString *bundleID = GunLayoutBundleID(layout);
-        if (!bundleID) { GunLog(@"layout bundleID unknown"); continue; }
-        if (GunIsProtected(bundleID)) continue;
-        NSMethodSignature *sig = [switcher methodSignatureForSelector:
-            @selector(_deleteAppLayout:forReason:)];
-        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-        inv.target = switcher;
-        inv.selector = @selector(_deleteAppLayout:forReason:);
-        long long reason = 1;
-        [inv setArgument:&layout atIndex:2];
-        [inv setArgument:&reason atIndex:3];
-        [inv invoke];
+        if (!bundleID || GunIsProtected(bundleID)) continue;
+        if ([done containsObject:bundleID]) continue;
+        [done addObject:bundleID];
+        [switcher performSelector:@selector(_deleteAppLayoutsMatchingBundleIdentifier:)
+                       withObject:bundleID];
         removed++;
     }
     return removed;
