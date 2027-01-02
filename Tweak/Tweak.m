@@ -6,6 +6,7 @@
 #import <sys/sysctl.h>
 #import <signal.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 #define PROC_PIDTASKINFO 4
 struct proc_taskinfo {
@@ -205,26 +206,95 @@ static NSUInteger GunRemoveSwitcherCards(void) {
 // "Clear All Notifications" action). All calls are guarded; if the
 // instance or methods are unavailable we only log and skip.
 static __weak id GunMasterList = nil;
+static __weak id GunListVC = nil;
+static NSMutableArray *GunSections = nil;
+// Hooks are added directly on the target class (never swizzling an
+// inherited method, which would affect the superclass globally) and
+// call through to super.
+static id GunSuperInit(id self, SEL _cmd) {
+    struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+    return ((id (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
+}
 static IMP GunOrigMasterInit = NULL;
-static IMP GunOrigMasterSetDelegate = NULL;
-
+static IMP GunOrigSectionInit = NULL;
 static id GunMasterInitHook(id self, SEL _cmd) {
-    id result = ((id (*)(id, SEL))GunOrigMasterInit)(self, _cmd);
+    id result = GunOrigMasterInit
+        ? ((id (*)(id, SEL))GunOrigMasterInit)(self, _cmd)
+        : GunSuperInit(self, _cmd);
     GunMasterList = result ?: self;
     return result;
 }
-static void GunMasterSetDelegateHook(id self, SEL _cmd, id delegate) {
-    GunMasterList = self;
-    ((void (*)(id, SEL, id))GunOrigMasterSetDelegate)(self, _cmd, delegate);
+
+static id GunSectionInitWithTitleHook(id self, SEL _cmd, id title, unsigned long long type) {
+    id result = GunOrigSectionInit
+        ? ((id (*)(id, SEL, id, unsigned long long))GunOrigSectionInit)(self, _cmd, title, type)
+        : self;
+    id obj = result ?: self;
+    if (!GunSections) GunSections = [NSMutableArray array];
+    if (![GunSections containsObject:obj]) [GunSections addObject:obj];
+    return result;
+}
+static NSMutableDictionary *GunOrigIMPs = nil;
+static IMP GunOrigFor(id self, SEL _cmd) {
+    NSString *key = [NSString stringWithFormat:@"%@/%@",
+                     NSStringFromClass(object_getClass(self)),
+                     NSStringFromSelector(_cmd)];
+    NSValue *v = GunOrigIMPs[key];
+    return v ? (IMP)v.pointerValue : NULL;
+}
+static id GunVCInitHook(id self, SEL _cmd) {
+    IMP orig = GunOrigFor(self, _cmd);
+    id result = orig ? ((id (*)(id, SEL))orig)(self, _cmd)
+                     : GunSuperInit(self, _cmd);
+    GunListVC = result ?: self;
+    return result;
+}
+static void GunVCViewDidLoadHook(id self, SEL _cmd) {
+    GunListVC = self;
+    IMP orig = GunOrigFor(self, _cmd);
+    if (orig) { ((void (*)(id, SEL))orig)(self, _cmd); return; }
+    struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+    ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
+}
+// Swizzle only if the method is defined directly on cls; otherwise add
+// an override. Never touch an inherited method implementation.
+static IMP GunHookMethod(Class cls, SEL sel, IMP hook, const char *types) {
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    Method found = NULL;
+    for (unsigned int i = 0; i < count; i++) {
+        if (method_getName(methods[i]) == sel) { found = methods[i]; break; }
+    }
+    IMP orig = NULL;
+    if (found) {
+        orig = method_setImplementation(found, hook);
+        if (!GunOrigIMPs) GunOrigIMPs = [NSMutableDictionary dictionary];
+        NSString *key = [NSString stringWithFormat:@"%@/%@",
+                         NSStringFromClass(cls), NSStringFromSelector(sel)];
+        GunOrigIMPs[key] = [NSValue valueWithPointer:(void *)orig];
+    }
+    else class_addMethod(cls, sel, hook, types);
+    free(methods);
+    return orig;
 }
 static void GunInstallNotificationCapture(void) {
     Class cls = NSClassFromString(@"NCNotificationMasterList");
-    if (!cls) { GunLog(@"notif class missing"); return; }
-    Method initM = class_getInstanceMethod(cls, @selector(init));
-    if (initM) GunOrigMasterInit = method_setImplementation(initM, (IMP)GunMasterInitHook);
-    Method delM = class_getInstanceMethod(cls, @selector(setDelegate:));
-    if (delM) GunOrigMasterSetDelegate = method_setImplementation(delM, (IMP)GunMasterSetDelegateHook);
-    GunLog(@"notif capture installed");
+    if (cls) GunOrigMasterInit = GunHookMethod(cls, @selector(init),
+                                               (IMP)GunMasterInitHook, "@@:");
+    Class secCls = NSClassFromString(@"NCNotificationStructuredSectionList");
+    if (secCls) GunOrigSectionInit = GunHookMethod(
+        secCls, @selector(initWithTitle:sectionType:),
+        (IMP)GunSectionInitWithTitleHook, "@@:@Q");
+    for (NSString *name in @[@"NCNotificationStructuredListViewController",
+                             @"NCNotificationCombinedListViewController",
+                             @"CSCombinedListViewController"]) {
+        Class vcCls = NSClassFromString(name);
+        if (!vcCls) continue;
+        GunHookMethod(vcCls, @selector(init), (IMP)GunVCInitHook, "@@:");
+        GunHookMethod(vcCls, @selector(viewDidLoad), (IMP)GunVCViewDidLoadHook, "v@:");
+    }
+    GunLog([NSString stringWithFormat:@"notif capture installed master=%@ sec=%@",
+            cls, secCls]);
 }
 
 static NSUInteger GunSectionCount(id section) {
@@ -242,25 +312,51 @@ static NSUInteger GunSectionCount(id section) {
 
 // Returns number of notifications cleared, or -1 if unavailable.
 static NSInteger GunClearNotifications(void) {
+    NSMutableArray *sections = [NSMutableArray array];
+    if (GunSections) [sections addObjectsFromArray:GunSections];
     id master = GunMasterList;
-    if (!master) { GunLog(@"notif master nil"); return -1; }
-    NSArray<NSString *> *keys = @[@"incomingSectionList", @"historySectionList",
-                                  @"missedSectionList", @"currentDigestSectionList",
-                                  @"upcomingDigestSectionList", @"upcomingMissedSectionList"];
-    NSUInteger total = 0;
-    BOOL any = NO;
-    for (NSString *key in keys) {
-        id section = nil;
-        @try { section = [master valueForKey:key]; } @catch (__unused id e) {}
-        if (!section) continue;
-        if (![section respondsToSelector:@selector(clearAllNotificationRequests)]) continue;
-        total += GunSectionCount(section);
-        [section performSelector:@selector(clearAllNotificationRequests)];
-        any = YES;
+    if (master) {
+        for (NSString *key in @[@"incomingSectionList", @"historySectionList",
+                                @"missedSectionList", @"currentDigestSectionList",
+                                @"upcomingDigestSectionList", @"upcomingMissedSectionList"]) {
+            id section = nil;
+            @try { section = [master valueForKey:key]; } @catch (__unused id e) {}
+            if (section && ![sections containsObject:section]) [sections addObject:section];
+        }
     }
-    GunLog([NSString stringWithFormat:@"notif cleared=%lu any=%d",
-            (unsigned long)total, any]);
-    return any ? (NSInteger)total : -1;
+    NSUInteger total = 0;
+    for (id section in sections) total += GunSectionCount(section);
+    BOOL acted = NO;
+    // Preferred: list view controller / master clear-all (system path).
+    for (id target in @[GunListVC ?: [NSNull null], master ?: [NSNull null]]) {
+        if ([target isKindOfClass:[NSNull class]]) continue;
+        for (NSString *selName in @[@"_clearAllNotificationRequests",
+                                    @"clearAllNotificationRequests"]) {
+            SEL sel = NSSelectorFromString(selName);
+            if ([target respondsToSelector:sel]) {
+                [target performSelector:sel];
+                acted = YES;
+                GunLog([NSString stringWithFormat:@"notif clear via %@ %@",
+                        NSStringFromClass([target class]), selName]);
+                break;
+            }
+        }
+        if (acted) break;
+    }
+    if (!acted) {
+        for (id section in sections) {
+            if ([section respondsToSelector:@selector(clearAllNotificationRequests)]) {
+                [section performSelector:@selector(clearAllNotificationRequests)];
+                acted = YES;
+            }
+        }
+        if (acted) GunLog(@"notif clear via sections");
+    }
+    GunLog([NSString stringWithFormat:
+        @"notif master=%@ vc=%@ sections=%lu counted=%lu acted=%d",
+        master, GunListVC, (unsigned long)sections.count,
+        (unsigned long)total, acted]);
+    return acted ? (NSInteger)total : -1;
 }
 
 static void GunShowToast(NSString *text) {
