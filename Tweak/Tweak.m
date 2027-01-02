@@ -335,27 +335,6 @@ static NSUInteger GunSectionCount(id section) {
 }
 
 
-static void GunLogClearSelectors(id obj, NSString *label) {
-    if (!obj) return;
-    NSMutableArray *hits = [NSMutableArray array];
-    Class cls = object_getClass(obj);
-    while (cls && cls != [NSObject class]) {
-        unsigned int count = 0;
-        Method *methods = class_copyMethodList(cls, &count);
-        for (unsigned int i = 0; i < count; i++) {
-            NSString *name = NSStringFromSelector(method_getName(methods[i]));
-            NSString *low = name.lowercaseString;
-            if ([low containsString:@"clear"] || [low containsString:@"dismissall"] ||
-                [low containsString:@"removeall"])
-                [hits addObject:[NSString stringWithFormat:@"%@.%@", NSStringFromClass(cls), name]];
-        }
-        free(methods);
-        cls = class_getSuperclass(cls);
-    }
-    GunLog([NSString stringWithFormat:@"notif selectors %@ %@", label,
-            [hits componentsJoinedByString:@","]]);
-}
-
 // Returns number of notifications cleared, or -1 if unavailable.
 static NSInteger GunClearNotifications(void) {
     NSMutableArray *sections = [NSMutableArray array];
@@ -372,9 +351,6 @@ static NSInteger GunClearNotifications(void) {
     }
     NSUInteger total = 0;
     for (id section in sections) total += GunSectionCount(section);
-    GunLogClearSelectors(master, @"master");
-    GunLogClearSelectors(GunListVC, @"vc");
-    GunLogClearSelectors(sections.firstObject, @"section");
     BOOL acted = NO;
     // Preferred: list view controller / master clear-all (system path).
     for (id target in @[GunListVC ?: [NSNull null], master ?: [NSNull null]]) {
