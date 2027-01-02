@@ -3,18 +3,19 @@
 <p align="center"><strong>简体中文</strong> | <a href="README.en.md">English</a></p>
 
 「滚」的 Dopamine 越狱插件版：控制中心点一下，清理全部后台应用，
-并连任务窗口卡片一起移除。与 TrollStore IPA 版
+连任务窗口卡片和通知中心全部通知一起移除。与 TrollStore IPA 版
 [Memory-Cleaner](https://github.com/Jiong-Vip/Memory-Cleaner) 双轨并行，
 IPA 版重启后也能用，插件版清理更彻底。
 
 ## 功能
 
-- 控制中心模块（风图标）一键触发，任何界面都能清。
+- 控制中心模块（垃圾桶图标）一键触发，任何界面都能清。
 - 清理范围：用户、侧载、巨魔与苹果自带应用；不碰巨魔本体
   （`com.opa334.*`）、SpringBoard 和系统守护进程。
 - 先 SIGTERM，复查残留再 SIGKILL；随后移除被清理应用的
   任务窗口卡片。
-- SpringBoard 内 Toast 反馈应用数、进程数、约释放内存。
+- 同时清空通知中心与锁屏的全部通知卡片（实时活动不动）。
+- SpringBoard 内单行 Toast 反馈应用数、进程数、约释放内存与通知数。
 
 注意：iOS 本来就会把挂起应用留在内存作缓存、压力大时自动回收。
 杀后台能立刻释放内存，但这些应用下次启动会变慢。
