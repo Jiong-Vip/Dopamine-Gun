@@ -1,6 +1,6 @@
 // 滚 Gun tweak: injected into SpringBoard. Triggered by the Control
 // Center module via Darwin notification. Cleans background apps and
-// removes their app-switcher cards.
+// removes their app-switcher cards and clears all notifications.
 #import <UIKit/UIKit.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <sys/sysctl.h>
@@ -198,6 +198,71 @@ static NSUInteger GunRemoveSwitcherCards(void) {
     return removed;
 }
 
+
+// --- Notification Center clearing ---
+// Capture the NCNotificationMasterList instance SpringBoard creates, then
+// ask its section lists to clear all requests (same path as the system
+// "Clear All Notifications" action). All calls are guarded; if the
+// instance or methods are unavailable we only log and skip.
+static __weak id GunMasterList = nil;
+static IMP GunOrigMasterInit = NULL;
+static IMP GunOrigMasterSetDelegate = NULL;
+
+static id GunMasterInitHook(id self, SEL _cmd) {
+    id result = ((id (*)(id, SEL))GunOrigMasterInit)(self, _cmd);
+    GunMasterList = result ?: self;
+    return result;
+}
+static void GunMasterSetDelegateHook(id self, SEL _cmd, id delegate) {
+    GunMasterList = self;
+    ((void (*)(id, SEL, id))GunOrigMasterSetDelegate)(self, _cmd, delegate);
+}
+static void GunInstallNotificationCapture(void) {
+    Class cls = NSClassFromString(@"NCNotificationMasterList");
+    if (!cls) { GunLog(@"notif class missing"); return; }
+    Method initM = class_getInstanceMethod(cls, @selector(init));
+    if (initM) GunOrigMasterInit = method_setImplementation(initM, (IMP)GunMasterInitHook);
+    Method delM = class_getInstanceMethod(cls, @selector(setDelegate:));
+    if (delM) GunOrigMasterSetDelegate = method_setImplementation(delM, (IMP)GunMasterSetDelegateHook);
+    GunLog(@"notif capture installed");
+}
+
+static NSUInteger GunSectionCount(id section) {
+    NSUInteger total = 0;
+    @try {
+        NSArray *groups = [section valueForKey:@"notificationGroups"];
+        for (id group in groups) {
+            NSArray *reqs = nil;
+            @try { reqs = [group valueForKey:@"notificationRequests"]; } @catch (__unused id e) {}
+            total += reqs.count ?: 1;
+        }
+    } @catch (__unused id e) {}
+    return total;
+}
+
+// Returns number of notifications cleared, or -1 if unavailable.
+static NSInteger GunClearNotifications(void) {
+    id master = GunMasterList;
+    if (!master) { GunLog(@"notif master nil"); return -1; }
+    NSArray<NSString *> *keys = @[@"incomingSectionList", @"historySectionList",
+                                  @"missedSectionList", @"currentDigestSectionList",
+                                  @"upcomingDigestSectionList", @"upcomingMissedSectionList"];
+    NSUInteger total = 0;
+    BOOL any = NO;
+    for (NSString *key in keys) {
+        id section = nil;
+        @try { section = [master valueForKey:key]; } @catch (__unused id e) {}
+        if (!section) continue;
+        if (![section respondsToSelector:@selector(clearAllNotificationRequests)]) continue;
+        total += GunSectionCount(section);
+        [section performSelector:@selector(clearAllNotificationRequests)];
+        any = YES;
+    }
+    GunLog([NSString stringWithFormat:@"notif cleared=%lu any=%d",
+            (unsigned long)total, any]);
+    return any ? (NSInteger)total : -1;
+}
+
 static void GunShowToast(NSString *text) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIWindow *window = nil;
@@ -217,12 +282,15 @@ static void GunShowToast(NSString *text) {
         label.textColor = [UIColor whiteColor];
         label.textAlignment = NSTextAlignmentCenter;
         label.backgroundColor = [UIColor colorWithWhite:0 alpha:0.72];
-        label.layer.cornerRadius = 18;
+        label.layer.cornerRadius = 22;
         label.layer.masksToBounds = YES;
-        label.numberOfLines = 2;
-        CGFloat w = MIN(window.bounds.size.width - 64, 340);
+        label.numberOfLines = 1;
+        label.adjustsFontSizeToFitWidth = YES;
+        label.minimumScaleFactor = 0.7;
+        CGSize textSize = [text sizeWithAttributes:@{NSFontAttributeName: label.font}];
+        CGFloat w = MIN(window.bounds.size.width - 48, textSize.width + 40);
         label.frame = CGRectMake((window.bounds.size.width - w) / 2,
-                                 window.bounds.size.height - 170, w, 56);
+                                 window.bounds.size.height - 140, w, 44);
         label.alpha = 0;
         [window addSubview:label];
         [UIView animateWithDuration:0.25 animations:^{ label.alpha = 1; }];
@@ -247,18 +315,24 @@ static void GunClean(void) {
             if (targets[pid]) kill(pid.intValue, SIGKILL);
         }
         __block NSUInteger cards = 0;
+        __block NSInteger notifs = -1;
         dispatch_sync(dispatch_get_main_queue(), ^{
             cards = GunRemoveSwitcherCards();
+            notifs = GunClearNotifications();
         });
         double mb = resident / 1048576.0;
         GunLog([NSString stringWithFormat:
-            @"clean apps=%lu procs=%lu cards=%lu mb=%.0f",
+            @"clean apps=%lu procs=%lu cards=%lu mb=%.0f notifs=%ld",
             (unsigned long)hitApps.count, (unsigned long)targets.count,
-            (unsigned long)cards, mb]);
-        GunShowToast(hitApps.count > 0
-            ? [NSString stringWithFormat:@"滚 · 已清理 %lu 个应用 · %lu 个进程\n释放约 %.0f MB",
-               (unsigned long)hitApps.count, (unsigned long)targets.count, mb]
-            : @"滚 · 后台很干净，无需清理");
+            (unsigned long)cards, mb, (long)notifs]);
+        if (hitApps.count > 0 || notifs > 0) {
+            GunShowToast([NSString stringWithFormat:
+                @"滚 · %lu 应用 · %lu 进程 · %.0f MB · 通知 %ld",
+                (unsigned long)hitApps.count, (unsigned long)targets.count,
+                mb, (long)MAX(notifs, 0)]);
+        } else {
+            GunShowToast(@"滚 · 后台很干净 · 通知 0");
+        }
     });
 }
 
@@ -274,6 +348,7 @@ __attribute__((constructor)) static void GunInit(void) {
             NULL, GunNotificationCallback,
             CFSTR("com.jiong.gun.clean"), NULL,
             CFNotificationSuspensionBehaviorDeliverImmediately);
+        GunInstallNotificationCapture();
         GunLog(@"loaded");
     }
 }
