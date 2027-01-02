@@ -336,67 +336,24 @@ static NSUInteger GunSectionCount(id section) {
 
 
 // Returns number of notifications cleared, or -1 if unavailable.
+// iOS 16.2 verified on device: NCNotificationMasterList -clearAll.
 static NSInteger GunClearNotifications(void) {
-    NSMutableArray *sections = [NSMutableArray array];
-    if (GunSections) [sections addObjectsFromArray:GunSections];
     id master = GunMasterList;
-    if (master) {
-        for (NSString *key in @[@"incomingSectionList", @"historySectionList",
-                                @"missedSectionList", @"currentDigestSectionList",
-                                @"upcomingDigestSectionList", @"upcomingMissedSectionList"]) {
-            id section = nil;
-            @try { section = [master valueForKey:key]; } @catch (__unused id e) {}
-            if (section && ![sections containsObject:section]) [sections addObject:section];
-        }
+    if (!master || ![master respondsToSelector:@selector(clearAll)]) {
+        GunLog(@"notif master unavailable");
+        return -1;
     }
     NSUInteger total = 0;
-    for (id section in sections) total += GunSectionCount(section);
-    BOOL acted = NO;
-    // Preferred: list view controller / master clear-all (system path).
-    for (id target in @[GunListVC ?: [NSNull null], master ?: [NSNull null]]) {
-        if ([target isKindOfClass:[NSNull class]]) continue;
-        for (NSString *selName in @[@"_clearAllNotificationRequests",
-                                    @"clearAllNotificationRequests",
-                                    @"clearAllNotifications",
-                                    @"_clearAllNotifications",
-                                    @"removeAllNotificationRequests",
-                                    @"clearNotificationRequests",
-                                    @"dismissAllNotifications",
-                                    @"clearAll"]) {
-            SEL sel = NSSelectorFromString(selName);
-            if ([target respondsToSelector:sel]) {
-                [target performSelector:sel];
-                acted = YES;
-                GunLog([NSString stringWithFormat:@"notif clear via %@ %@",
-                        NSStringFromClass([target class]), selName]);
-                break;
-            }
-        }
-        if (acted) break;
+    for (NSString *key in @[@"incomingSectionList", @"historySectionList",
+                            @"missedSectionList", @"currentDigestSectionList",
+                            @"upcomingDigestSectionList", @"upcomingMissedSectionList"]) {
+        id section = nil;
+        @try { section = [master valueForKey:key]; } @catch (__unused id e) {}
+        if (section) total += GunSectionCount(section);
     }
-    if (!acted) {
-        for (id section in sections) {
-            for (NSString *selName in @[@"clearAllNotificationRequests",
-                                        @"_clearAllNotificationRequests",
-                                        @"clearAllNotifications",
-                                        @"removeAllNotificationRequests",
-                                        @"clearNotificationRequests",
-                                        @"clearAll"]) {
-                SEL sel = NSSelectorFromString(selName);
-                if ([section respondsToSelector:sel]) {
-                    [section performSelector:sel];
-                    acted = YES;
-                    break;
-                }
-            }
-        }
-        if (acted) GunLog(@"notif clear via sections");
-    }
-    GunLog([NSString stringWithFormat:
-        @"notif master=%@ vc=%@ sections=%lu counted=%lu acted=%d",
-        master, GunListVC, (unsigned long)sections.count,
-        (unsigned long)total, acted]);
-    return acted ? (NSInteger)total : -1;
+    [master performSelector:@selector(clearAll)];
+    GunLog([NSString stringWithFormat:@"notif cleared=%lu", (unsigned long)total]);
+    return (NSInteger)total;
 }
 
 static void GunShowToast(NSString *text) {
