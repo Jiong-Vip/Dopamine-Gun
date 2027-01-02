@@ -7,6 +7,7 @@
 #import <signal.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <dlfcn.h>
 
 #define PROC_PIDTASKINFO 4
 struct proc_taskinfo {
@@ -277,10 +278,32 @@ static IMP GunHookMethod(Class cls, SEL sel, IMP hook, const char *types) {
     free(methods);
     return orig;
 }
+static BOOL GunCaptureInstalled = NO;
+static void GunMasterSetDelegateHook(id self, SEL _cmd, id delegate) {
+    GunMasterList = self;
+    IMP orig = GunOrigFor(self, _cmd);
+    if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, delegate);
+}
+static void GunMasterScrollHook(id self, SEL _cmd, id scrollView) {
+    GunMasterList = self;
+    IMP orig = GunOrigFor(self, _cmd);
+    if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, scrollView);
+}
 static void GunInstallNotificationCapture(void) {
+    if (GunCaptureInstalled) return;
+    // Notification classes may not be loaded when the tweak constructor
+    // runs; load the framework explicitly so NSClassFromString works.
+    dlopen("/System/Library/PrivateFrameworks/UserNotificationsUIKit.framework/UserNotificationsUIKit",
+           RTLD_NOW);
     Class cls = NSClassFromString(@"NCNotificationMasterList");
-    if (cls) GunOrigMasterInit = GunHookMethod(cls, @selector(init),
-                                               (IMP)GunMasterInitHook, "@@:");
+    if (cls) {
+        GunOrigMasterInit = GunHookMethod(cls, @selector(init),
+                                          (IMP)GunMasterInitHook, "@@:");
+        GunHookMethod(cls, @selector(setDelegate:),
+                      (IMP)GunMasterSetDelegateHook, "v@:@");
+        GunHookMethod(cls, @selector(scrollViewDidScroll:),
+                      (IMP)GunMasterScrollHook, "v@:@");
+    }
     Class secCls = NSClassFromString(@"NCNotificationStructuredSectionList");
     if (secCls) GunOrigSectionInit = GunHookMethod(
         secCls, @selector(initWithTitle:sectionType:),
@@ -293,8 +316,9 @@ static void GunInstallNotificationCapture(void) {
         GunHookMethod(vcCls, @selector(init), (IMP)GunVCInitHook, "@@:");
         GunHookMethod(vcCls, @selector(viewDidLoad), (IMP)GunVCViewDidLoadHook, "v@:");
     }
-    GunLog([NSString stringWithFormat:@"notif capture installed master=%@ sec=%@",
-            cls, secCls]);
+    GunCaptureInstalled = (cls != nil);
+    GunLog([NSString stringWithFormat:@"notif capture installed=%d master=%@ sec=%@",
+            GunCaptureInstalled, cls, secCls]);
 }
 
 static NSUInteger GunSectionCount(id section) {
@@ -445,6 +469,13 @@ __attribute__((constructor)) static void GunInit(void) {
             CFSTR("com.jiong.gun.clean"), NULL,
             CFNotificationSuspensionBehaviorDeliverImmediately);
         GunInstallNotificationCapture();
+        // Retry shortly after SpringBoard finishes launching, in case the
+        // notification stack was not ready at constructor time.
+        for (NSNumber *delay in @[@2, @10]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{ GunInstallNotificationCapture(); });
+        }
         GunLog(@"loaded");
     }
 }
